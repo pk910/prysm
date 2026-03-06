@@ -44,9 +44,10 @@ const (
 type StateOrBlockId string
 
 const (
-	IdGenesis   StateOrBlockId = "genesis"
-	IdHead      StateOrBlockId = "head"
-	IdFinalized StateOrBlockId = "finalized"
+	IdGenesis    StateOrBlockId = "genesis"
+	IdHead       StateOrBlockId = "head"
+	IdFinalized  StateOrBlockId = "finalized"
+	IdCheckpoint StateOrBlockId = "checkpoint"
 )
 
 // IdFromRoot encodes a block root in the format expected by the API in places where a root can be used to identify
@@ -190,6 +191,30 @@ func (c *Client) GetNodeVersion(ctx context.Context) (*NodeVersion, error) {
 		return nil, errors.Wrapf(err, "error unmarshaling response body: %s", string(b))
 	}
 	return parseNodeVersion(d.Data.Version)
+}
+
+// GetFinalizedEpoch fetches the current finalized epoch from the beacon node via
+// the /eth/v1/beacon/states/head/finality_checkpoints endpoint.
+func (c *Client) GetFinalizedEpoch(ctx context.Context) (primitives.Epoch, error) {
+	body, err := c.Get(ctx, "/eth/v1/beacon/states/head/finality_checkpoints")
+	if err != nil {
+		return 0, errors.Wrap(err, "error requesting finality checkpoints")
+	}
+	resp := &struct {
+		Data struct {
+			Finalized struct {
+				Epoch string `json:"epoch"`
+			} `json:"finalized"`
+		} `json:"data"`
+	}{}
+	if err := json.Unmarshal(body, resp); err != nil {
+		return 0, errors.Wrap(err, "error decoding finality checkpoints response")
+	}
+	epoch, err := strconv.ParseUint(resp.Data.Finalized.Epoch, 10, 64)
+	if err != nil {
+		return 0, errors.Wrap(err, "error parsing finalized epoch")
+	}
+	return primitives.Epoch(epoch), nil
 }
 
 // RenderGetStatePath formats a state id into a path for the GetState API endpoint.

@@ -20,6 +20,24 @@ import (
 // syncing, using the provided values as their point of origin. This is an alternative
 // to syncing from genesis, and should only be run on an empty database.
 func (s *Store) SaveOrigin(ctx context.Context, serState, serBlock []byte) error {
+	return s.saveOrigin(ctx, serState, serBlock, false)
+}
+
+// SaveOriginUnfinalized is like SaveOrigin but preserves the state's actual finalized and
+// justified checkpoint epochs instead of deriving them from the anchor block's slot. The
+// checkpoint roots are set to the anchor block root (since that is the only block/state
+// available in the DB), but the epochs reflect the true chain finality at the time the
+// state was produced. This is necessary for unfinalized checkpoint sync where the state
+// epoch is ahead of the finalized epoch.
+func (s *Store) SaveOriginUnfinalized(ctx context.Context, serState, serBlock []byte) error {
+	return s.saveOrigin(ctx, serState, serBlock, true)
+}
+
+// saveOrigin is the shared implementation for SaveOrigin and SaveOriginUnfinalized.
+// When unfinalized is true, it uses the state's actual finalized/justified checkpoint
+// epochs (with the anchor block root) instead of deriving both epoch and root from
+// the anchor block's slot.
+func (s *Store) saveOrigin(ctx context.Context, serState, serBlock []byte, unfinalized bool) error {
 	cf, err := detect.FromState(serState)
 	if err != nil {
 		return errors.Wrap(err, "could not sniff config+fork for origin state bytes")
@@ -30,8 +48,9 @@ func (s *Store) SaveOrigin(ctx context.Context, serState, serBlock []byte) error
 	}
 
 	log.WithFields(logrus.Fields{
-		"configName": cf.Config.ConfigName,
-		"forkName":   version.String(cf.Fork),
+		"configName":  cf.Config.ConfigName,
+		"forkName":    version.String(cf.Fork),
+		"unfinalized": unfinalized,
 	}).Info("Detected supported config for state & block version")
 
 	state, err := cf.UnmarshalBeaconState(serState)
@@ -99,23 +118,40 @@ func (s *Store) SaveOrigin(ctx context.Context, serState, serBlock []byte) error
 		return errors.Wrap(err, "save origin checkpoint block root")
 	}
 
-	// rebuild the checkpoint from the block
-	// use it to mark the block as justified and finalized
-	slotEpoch, err := wblk.Block().Slot().SafeDivSlot(params.BeaconConfig().SlotsPerEpoch)
-	if err != nil {
-		return err
+	var justifiedChkpt, finalizedChkpt *ethpb.Checkpoint
+	if unfinalized {
+		// For unfinalized checkpoint sync, use the anchor block root for both finalized
+		// and justified checkpoints, but with the actual epochs from the state's internal
+		// checkpoints. This ensures:
+		// 1. StateByRoot calls succeed (the anchor block/state are the only ones in DB)
+		// 2. Fork choice has correct epoch values for attestation filtering
+		// 3. SaveFinalizedCheckpoint does not walk non-existent block ancestry
+		finalizedCp := state.FinalizedCheckpoint()
+		justifiedCp := state.CurrentJustifiedCheckpoint()
+		log.WithFields(logrus.Fields{
+			"finalizedEpoch": finalizedCp.Epoch,
+			"justifiedEpoch": justifiedCp.Epoch,
+			"anchorSlot":     slot,
+		}).Info("Using state's actual finalized/justified epochs with anchor root")
+		justifiedChkpt = &ethpb.Checkpoint{Epoch: justifiedCp.Epoch, Root: blockRoot[:]}
+		finalizedChkpt = &ethpb.Checkpoint{Epoch: finalizedCp.Epoch, Root: blockRoot[:]}
+	} else {
+		// For standard (finalized) checkpoint sync, derive epoch from the block slot
+		// and use the block root for both finalized and justified checkpoints.
+		slotEpoch, err := wblk.Block().Slot().SafeDivSlot(params.BeaconConfig().SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
+		chkpt := &ethpb.Checkpoint{Epoch: primitives.Epoch(slotEpoch), Root: blockRoot[:]}
+		justifiedChkpt = chkpt
+		finalizedChkpt = chkpt
 	}
 
-	chkpt := &ethpb.Checkpoint{
-		Epoch: primitives.Epoch(slotEpoch),
-		Root:  blockRoot[:],
-	}
-
-	if err = s.SaveJustifiedCheckpoint(ctx, chkpt); err != nil {
+	if err = s.SaveJustifiedCheckpoint(ctx, justifiedChkpt); err != nil {
 		return errors.Wrap(err, "save justified checkpoint")
 	}
 
-	if err = s.SaveFinalizedCheckpoint(ctx, chkpt); err != nil {
+	if err = s.SaveFinalizedCheckpoint(ctx, finalizedChkpt); err != nil {
 		return errors.Wrap(err, "save finalized checkpoint")
 	}
 	return nil
