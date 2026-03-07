@@ -133,7 +133,10 @@ func (dl *APIInitializerUnfinalized) Initialize(ctx context.Context, d db.Databa
 		return errors.Wrap(err, "Error retrieving checkpoint origin state and block")
 	}
 
-	isUnfinalized, networkFinalizedEpoch := dl.detectUnfinalized(ctx, od)
+	isUnfinalized, networkFinalizedEpoch, err := dl.detectUnfinalized(ctx, od)
+	if err != nil {
+		return errors.Wrap(err, "Error detecting finalization status of checkpoint state")
+	}
 	stateEpoch := primitives.Epoch(od.st.Slot() / params.BeaconConfig().SlotsPerEpoch)
 
 	if isUnfinalized {
@@ -155,14 +158,13 @@ func (dl *APIInitializerUnfinalized) Initialize(ctx context.Context, d db.Databa
 // epoch against the network's current finalized epoch. The network finalized epoch is fetched
 // via a separate API call because the state's internal finalized_checkpoint may be stale after
 // a long period of non-finalization followed by recovery.
-func (dl *APIInitializerUnfinalized) detectUnfinalized(ctx context.Context, od *OriginData) (bool, primitives.Epoch) {
+func (dl *APIInitializerUnfinalized) detectUnfinalized(ctx context.Context, od *OriginData) (bool, primitives.Epoch, error) {
 	stateEpoch := primitives.Epoch(od.st.Slot() / params.BeaconConfig().SlotsPerEpoch)
 	networkFinalizedEpoch, err := dl.c.GetFinalizedEpoch(ctx)
 	if err != nil {
-		log.WithError(err).Warn("Failed to fetch network finalized epoch, falling back to state-internal check")
-		networkFinalizedEpoch = od.st.FinalizedCheckpoint().Epoch
+		return false, 0, errors.Wrap(err, "failed to fetch network finalized epoch from checkpoint sync source")
 	}
-	return stateEpoch > networkFinalizedEpoch, networkFinalizedEpoch
+	return stateEpoch > networkFinalizedEpoch, networkFinalizedEpoch, nil
 }
 
 // downloadOriginData downloads a beacon state and its corresponding block using the given state/block
