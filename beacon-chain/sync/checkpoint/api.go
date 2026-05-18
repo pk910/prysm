@@ -97,32 +97,105 @@ func fname(prefix string, vu *detect.VersionedUnmarshaler, slot primitives.Slot,
 	return fmt.Sprintf("%s_%s_%s_%d-%#x.ssz", prefix, vu.Config.ConfigName, version.String(vu.Fork), slot, root)
 }
 
-// DownloadFinalizedData downloads the most recently finalized state, and the block most recently applied to that state.
-// This pair can be used to initialize a new beacon node via checkpoint sync.
-func DownloadFinalizedData(ctx context.Context, client *beacon.Client) (*OriginData, error) {
-	sb, err := client.GetState(ctx, beacon.IdFinalized)
+// NewAPIInitializerUnfinalized creates an APIInitializer that downloads the "checkpoint" state
+// (which may be finalized or unfinalized) and auto-detects the appropriate initialization path.
+// This is used when --checkpoint-sync-unfinalized is set along with --checkpoint-sync-url.
+func NewAPIInitializerUnfinalized(beaconNodeHost string) (*APIInitializerUnfinalized, error) {
+	c, err := beacon.NewClient(beaconNodeHost, client.WithMaxBodySize(client.MaxBodySizeState))
+	if err != nil {
+		return nil, errors.Wrapf(err, "unable to parse beacon node url or hostname - %s", beaconNodeHost)
+	}
+	return &APIInitializerUnfinalized{c: c}, nil
+}
+
+// APIInitializerUnfinalized manages initializing the beacon node using checkpoint sync, allowing
+// both finalized and unfinalized states. It auto-detects the state type and delegates to the
+// appropriate database initialization method.
+type APIInitializerUnfinalized struct {
+	c *beacon.Client
+}
+
+// Initialize downloads the checkpoint state and block, then auto-detects whether the state
+// is finalized or unfinalized. For unfinalized states, it uses SaveOriginUnfinalized which
+// preserves the state's actual finalized/justified checkpoint epochs. For finalized states,
+// it falls back to the standard SaveOrigin path.
+func (dl *APIInitializerUnfinalized) Initialize(ctx context.Context, d db.Database) error {
+	origin, err := d.OriginCheckpointBlockRoot(ctx)
+	if err == nil && origin != params.BeaconConfig().ZeroHash {
+		log.WithField("root", fmt.Sprintf("%#x", origin)).Info("Origin checkpoint found in the database, ignoring checkpoint sync flags")
+		return nil
+	}
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return errors.Wrap(err, "error while checking database for origin root")
+	}
+	od, err := downloadOriginData(ctx, dl.c, beacon.IdCheckpoint)
+	if err != nil {
+		return errors.Wrap(err, "Error retrieving checkpoint origin state and block")
+	}
+
+	isUnfinalized, networkFinalizedEpoch, err := dl.detectUnfinalized(ctx, od)
+	if err != nil {
+		return errors.Wrap(err, "Error detecting finalization status of checkpoint state")
+	}
+	stateEpoch := primitives.Epoch(od.st.Slot() / params.BeaconConfig().SlotsPerEpoch)
+
+	if isUnfinalized {
+		log.WithFields(logrus.Fields{
+			"stateEpoch":            stateEpoch,
+			"networkFinalizedEpoch": networkFinalizedEpoch,
+		}).Warn("Detected unfinalized checkpoint state - using actual finalized/justified checkpoints")
+		return d.SaveOriginUnfinalized(ctx, od.StateBytes(), od.BlockBytes())
+	}
+
+	log.WithFields(logrus.Fields{
+		"stateEpoch":            stateEpoch,
+		"networkFinalizedEpoch": networkFinalizedEpoch,
+	}).Info("Checkpoint state is finalized - using standard initialization")
+	return d.SaveOrigin(ctx, od.StateBytes(), od.BlockBytes())
+}
+
+// detectUnfinalized determines whether the downloaded state is unfinalized by comparing its
+// epoch against the network's current finalized epoch. The network finalized epoch is fetched
+// via a separate API call because the state's internal finalized_checkpoint may be stale after
+// a long period of non-finalization followed by recovery.
+func (dl *APIInitializerUnfinalized) detectUnfinalized(ctx context.Context, od *OriginData) (bool, primitives.Epoch, error) {
+	stateEpoch := primitives.Epoch(od.st.Slot() / params.BeaconConfig().SlotsPerEpoch)
+	networkFinalizedEpoch, err := dl.c.GetFinalizedEpoch(ctx)
+	if err != nil {
+		return false, 0, errors.Wrap(err, "failed to fetch network finalized epoch from checkpoint sync source")
+	}
+	return stateEpoch > networkFinalizedEpoch, networkFinalizedEpoch, nil
+}
+
+// downloadOriginData downloads a beacon state and its corresponding block using the given state/block
+// identifier. It validates that the block body root matches the state's latest block header, ensuring
+// consistency between the two. This is the shared download logic used by both finalized and unfinalized
+// checkpoint sync paths.
+func downloadOriginData(ctx context.Context, c *beacon.Client, id beacon.StateOrBlockId) (*OriginData, error) {
+	log.WithField("stateId", string(id)).Info("Downloading checkpoint state and block")
+	sb, err := c.GetState(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	vu, err := detect.FromState(sb)
 	if err != nil {
-		return nil, errors.Wrap(err, "error detecting chain config for finalized state")
+		return nil, errors.Wrap(err, "error detecting chain config for checkpoint state")
 	}
 
 	log.WithFields(logrus.Fields{
 		"name": vu.Config.ConfigName,
 		"fork": version.String(vu.Fork),
-	}).Info("Detected supported config in remote finalized state")
+	}).Info("Detected supported config in remote checkpoint state")
 
 	s, err := vu.UnmarshalBeaconState(sb)
 	if err != nil {
-		return nil, errors.Wrap(err, "error unmarshaling finalized state to correct version")
+		return nil, errors.Wrap(err, "error unmarshaling checkpoint state to correct version")
 	}
 
 	slot := s.LatestBlockHeader().Slot
-	bb, err := client.GetBlock(ctx, beacon.IdFromSlot(slot))
+	bb, err := c.GetBlock(ctx, id)
 	if err != nil {
-		return nil, errors.Wrapf(err, "error requesting block by slot = %d", slot)
+		return nil, errors.Wrapf(err, "error requesting checkpoint block for slot = %d", slot)
 	}
 	b, err := vu.UnmarshalBeaconBlock(bb)
 	if err != nil {
@@ -143,15 +216,15 @@ func DownloadFinalizedData(ctx context.Context, client *beacon.Client) (*OriginD
 	}
 	sr, err := s.HashTreeRoot(ctx)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to compute htr for finalized state at slot=%d", s.Slot())
+		return nil, errors.Wrapf(err, "failed to compute htr for checkpoint state at slot=%d", s.Slot())
 	}
 
-	log.
-		WithField("blockSlot", b.Block().Slot()).
-		WithField("stateSlot", s.Slot()).
-		WithField("stateRoot", hexutil.Encode(sr[:])).
-		WithField("blockRoot", hexutil.Encode(br[:])).
-		Info("Downloaded checkpoint sync state and block.")
+	log.WithFields(logrus.Fields{
+		"blockSlot": b.Block().Slot(),
+		"stateSlot": s.Slot(),
+		"stateRoot": hexutil.Encode(sr[:]),
+		"blockRoot": hexutil.Encode(br[:]),
+	}).Info("Downloaded checkpoint sync state and block")
 	if s.Version() >= version.Gloas {
 		if full, err := s.LatestBlockHashMatchesBidBlockHash(); err == nil && full {
 			log.Warn("Checkpoint sync state has payload already applied")
@@ -166,4 +239,10 @@ func DownloadFinalizedData(ctx context.Context, client *beacon.Client) (*OriginD
 		br: br,
 		sr: sr,
 	}, nil
+}
+
+// DownloadFinalizedData downloads the most recently finalized state, and the block most recently applied to that state.
+// This pair can be used to initialize a new beacon node via checkpoint sync.
+func DownloadFinalizedData(ctx context.Context, client *beacon.Client) (*OriginData, error) {
+	return downloadOriginData(ctx, client, beacon.IdFinalized)
 }

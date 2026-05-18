@@ -136,6 +136,7 @@ type NoHeadAccessDatabase interface {
 	// Support for checkpoint sync and backfill.
 	SaveOriginCheckpointBlockRoot(ctx context.Context, blockRoot [32]byte) error
 	SaveOrigin(ctx context.Context, serState, serBlock []byte) error
+	SaveOriginUnfinalized(ctx context.Context, serState, serBlock []byte) error
 	SaveBackfillStatus(context.Context, *dbval.BackfillStatus) error
 	BackfillFinalizedIndex(ctx context.Context, blocks []blocks.ROBlock, finalizedChildRoot [32]byte) error
 

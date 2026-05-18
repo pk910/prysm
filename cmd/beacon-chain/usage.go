@@ -153,6 +153,7 @@ var appHelpFlagGroups = []flagGroup{
 			checkpoint.BlockPath,
 			checkpoint.RemoteURL,
 			checkpoint.StatePath,
+			checkpoint.Unfinalized,
 			flags.WeakSubjectivityCheckpoint,
 			genesis.BeaconAPIURL,
 			genesis.StatePath,

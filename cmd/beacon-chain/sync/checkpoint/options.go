@@ -26,6 +26,12 @@ var (
 			"As an additional safety measure, it is strongly recommended to only use this option in conjunction with " +
 			"--weak-subjectivity-checkpoint flag",
 	}
+	Unfinalized = &cli.BoolFlag{
+		Name: "checkpoint-sync-unfinalized",
+		Usage: "When used with --checkpoint-sync-url, sync from the latest head state instead of " +
+			"the finalized state. This is useful when finalization is broken. " +
+			"WARNING: This is unsafe and may cause the node to follow a minority chain.",
+	}
 )
 
 // BeaconNodeOptions is responsible for determining if the checkpoint sync options have been used, and if so,
@@ -35,10 +41,15 @@ func BeaconNodeOptions(c *cli.Context) ([]node.Option, error) {
 	blockPath := c.Path(BlockPath.Name)
 	statePath := c.Path(StatePath.Name)
 	remoteURL := c.String(RemoteURL.Name)
+	unfinalized := c.Bool(Unfinalized.Name)
 	if remoteURL != "" {
 		opt := func(node *node.BeaconNode) error {
 			var err error
-			node.CheckpointInitializer, err = checkpoint.NewAPIInitializer(remoteURL)
+			if unfinalized {
+				node.CheckpointInitializer, err = checkpoint.NewAPIInitializerUnfinalized(remoteURL)
+			} else {
+				node.CheckpointInitializer, err = checkpoint.NewAPIInitializer(remoteURL)
+			}
 			if err != nil {
 				return errors.Wrap(err, "error while constructing beacon node api client for checkpoint sync")
 			}
